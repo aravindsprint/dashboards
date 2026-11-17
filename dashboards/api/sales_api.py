@@ -14,8 +14,43 @@ def _date_args(from_date, to_date):
     return from_date, to_date
 
 
-def _cf(company):
-    return "AND si.company=%s" if company else ""
+_ALIAS_DOCTYPE = {"si": "Sales Invoice", "so": "Sales Order"}
+
+
+def _can_read(doctype):
+    """Role check — does the session user have read access to this doctype?"""
+    return bool(frappe.has_permission(doctype, "read"))
+
+
+def _perm_cond(alias="si"):
+    """
+    SQL fragment that applies the session user's ERPNext permissions to a
+    raw query on Sales Invoice (alias si) / Sales Order (alias so):
+
+      • Role Permission  – no read access on the doctype → no rows
+      • User Permissions – Company / Customer / Cost Center / Territory …
+      • "If Owner" rules, shared docs and permission_query_conditions hooks
+
+    Same conditions the ERPNext list view uses, so the dashboard shows
+    exactly what the user could see in /app/sales-invoice and /app/sales-order.
+    """
+    doctype = _ALIAS_DOCTYPE[alias]
+    if not _can_read(doctype):
+        return " AND 1=0"
+
+    from frappe.desk.reportview import build_match_conditions
+    cond = build_match_conditions(doctype) or ""
+    if not cond:
+        return ""
+    cond = cond.replace(f"`tab{doctype}`.", f"{alias}.")
+    # queries are always run with params → literal % must be escaped
+    return " AND (" + cond.replace("%", "%%") + ")"
+
+
+def _cf(company, alias="si"):
+    """Company filter + permission conditions for the given table alias."""
+    company_cond = f" AND {alias}.company=%s" if company else ""
+    return company_cond + _perm_cond(alias)
 
 
 # ── existing endpoints (unchanged) ───────────────────────────────────────────
@@ -32,7 +67,7 @@ def get_dashboard_summary(from_date=None, to_date=None, company=None):
         filters={**fb, "posting_date": ["between", [from_date, to_date]]},
         fields=["grand_total", "outstanding_amount", "status", "name"],
         limit=10000,
-    )
+    ) if _can_read("Sales Invoice") else []
     total_invoiced   = sum(flt(r["grand_total"]) for r in si_data)
     total_outstanding = sum(flt(r["outstanding_amount"]) for r in si_data)
     total_collected  = total_invoiced - total_outstanding
@@ -47,7 +82,7 @@ def get_dashboard_summary(from_date=None, to_date=None, company=None):
         filters={**fb, "transaction_date": ["between", [from_date, to_date]]},
         fields=["grand_total", "advance_paid", "status", "delivery_status", "name"],
         limit=10000,
-    )
+    ) if _can_read("Sales Order") else []
     total_ordered   = sum(flt(r["grand_total"]) for r in so_data)
     order_count     = len(so_data)
     status_counts_so = {}
@@ -82,22 +117,21 @@ def get_dashboard_summary(from_date=None, to_date=None, company=None):
 @frappe.whitelist()
 def get_monthly_trend(months=6, company=None):
     from_date = add_months(nowdate(), -int(months))
-    cf = "AND company=%s" if company else ""
     p  = (from_date, company) if company else (from_date,)
 
     si_rows = frappe.db.sql(
         f"""SELECT DATE_FORMAT(posting_date,'%%Y-%%m') AS month,
                    SUM(grand_total) AS total, COUNT(name) AS cnt
-            FROM `tabSales Invoice`
-            WHERE docstatus=1 AND posting_date>=%s {cf}
+            FROM `tabSales Invoice` si
+            WHERE docstatus=1 AND posting_date>=%s {_cf(company, "si")}
             GROUP BY month ORDER BY month""",
         p, as_dict=True,
     )
     so_rows = frappe.db.sql(
         f"""SELECT DATE_FORMAT(transaction_date,'%%Y-%%m') AS month,
                    SUM(grand_total) AS total, COUNT(name) AS cnt
-            FROM `tabSales Order`
-            WHERE docstatus=1 AND transaction_date>=%s {cf}
+            FROM `tabSales Order` so
+            WHERE docstatus=1 AND transaction_date>=%s {_cf(company, "so")}
             GROUP BY month ORDER BY month""",
         p, as_dict=True,
     )
@@ -107,21 +141,20 @@ def get_monthly_trend(months=6, company=None):
 @frappe.whitelist()
 def get_top_customers(from_date=None, to_date=None, limit=10, company=None):
     from_date, to_date = _date_args(from_date, to_date)
-    cf = "AND company=%s" if company else ""
     p_si = [from_date, to_date] + ([company] if company else [])
     p_so = [from_date, to_date] + ([company] if company else [])
 
     top_si = frappe.db.sql(
         f"""SELECT customer, SUM(grand_total) AS revenue, COUNT(name) AS invoices
-            FROM `tabSales Invoice`
-            WHERE docstatus=1 AND posting_date BETWEEN %s AND %s {cf}
+            FROM `tabSales Invoice` si
+            WHERE docstatus=1 AND posting_date BETWEEN %s AND %s {_cf(company, "si")}
             GROUP BY customer ORDER BY revenue DESC LIMIT {int(limit)}""",
         p_si, as_dict=True,
     )
     top_so = frappe.db.sql(
         f"""SELECT customer, SUM(grand_total) AS order_value, COUNT(name) AS orders
-            FROM `tabSales Order`
-            WHERE docstatus=1 AND transaction_date BETWEEN %s AND %s {cf}
+            FROM `tabSales Order` so
+            WHERE docstatus=1 AND transaction_date BETWEEN %s AND %s {_cf(company, "so")}
             GROUP BY customer ORDER BY order_value DESC LIMIT {int(limit)}""",
         p_so, as_dict=True,
     )
@@ -137,7 +170,7 @@ def get_recent_transactions(limit=20, company=None):
         filters={"docstatus": 1, **cf},
         fields=["name", "customer", "posting_date as date", "grand_total", "outstanding_amount", "status"],
         order_by="posting_date desc", limit=int(limit),
-    )
+    ) if _can_read("Sales Invoice") else []
     for r in si: r["type"] = "Invoice"
 
     so = frappe.db.get_list(
@@ -145,7 +178,7 @@ def get_recent_transactions(limit=20, company=None):
         filters={"docstatus": 1, **cf},
         fields=["name", "customer", "transaction_date as date", "grand_total", "delivery_status", "status"],
         order_by="transaction_date desc", limit=int(limit),
-    )
+    ) if _can_read("Sales Order") else []
     for r in so: r["type"] = "Order"
 
     combined = sorted(si + so, key=lambda x: x.get("date") or "", reverse=True)
@@ -229,7 +262,7 @@ def get_commercial_name_wise(from_date=None, to_date=None, company=None, limit=1
             WHERE so.docstatus = 1
               AND so.transaction_date BETWEEN %s AND %s
               AND (soi.{so_col} IS NOT NULL AND soi.{so_col} != '')
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY soi.{so_col}
             ORDER BY order_value DESC
             LIMIT {int(limit)}""",
@@ -275,7 +308,7 @@ def get_uom_wise(from_date=None, to_date=None, company=None):
             WHERE so.docstatus = 1
               AND so.transaction_date BETWEEN %s AND %s
               AND (soi.uom IS NOT NULL AND soi.uom != '')
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY soi.uom
             ORDER BY order_value DESC""",
         p, as_dict=True,
@@ -321,7 +354,7 @@ def get_state_wise(from_date=None, to_date=None, company=None, limit=15):
             WHERE so.docstatus = 1
               AND so.transaction_date BETWEEN %s AND %s
               AND so.territory IS NOT NULL
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY state
             ORDER BY order_value DESC
             LIMIT {int(limit)}""",
@@ -369,7 +402,7 @@ def get_salesperson_wise(from_date=None, to_date=None, company=None, limit=15):
               AND st.parenttype = 'Sales Order'
               AND so.transaction_date BETWEEN %s AND %s
               AND st.sales_person IS NOT NULL
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY st.sales_person
             ORDER BY order_value DESC
             LIMIT {int(limit)}""",
@@ -424,7 +457,7 @@ def get_team_wise(from_date=None, to_date=None, company=None, limit=15):
               AND st.parenttype = 'Sales Order'
               AND so.transaction_date BETWEEN %s AND %s
               AND st.sales_person IS NOT NULL
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY department
             ORDER BY order_value DESC
             LIMIT {int(limit)}""",
@@ -524,7 +557,7 @@ def get_cost_center_wise(from_date=None, to_date=None, company=None, limit=15):
     from_date, to_date = _date_args(from_date, to_date)
     cf  = _cf(company)
     p   = [from_date, to_date] + ([company] if company else [])
-    cf_so = ("AND so.company=%s" if company else "")
+    cf_so = _cf(company, "so")
 
     # SI — item-level cost_center aggregated to invoice level
     si_rows = frappe.db.sql(
@@ -614,7 +647,7 @@ def get_naming_series_wise(from_date=None, to_date=None, company=None, limit=20)
               AND so.transaction_date BETWEEN %s AND %s
               AND so.naming_series IS NOT NULL
               AND so.naming_series != ''
-              {cf.replace('si.company', 'so.company')}
+              {_cf(company, "so")}
             GROUP BY so.naming_series
             ORDER BY order_value DESC
             LIMIT {int(limit)}""",
@@ -638,28 +671,16 @@ def has_app_permission():
 @frappe.whitelist()
 def check_app_permission():
     return "System Manager" in frappe.get_roles()
-# ── ADD THIS BLOCK TO THE BOTTOM OF sales_api.py ──────────────────────────
-# Paste everything below this line into:
-#   apps/dashboards/dashboards/api/sales_api.py
-
-@frappe.whitelist()
-# ── APPEND THIS ENTIRE BLOCK TO THE END OF sales_api.py ──────────────────────
 
 
 @frappe.whitelist()
-# ── APPEND THIS ENTIRE BLOCK TO THE END OF sales_api.py ──────────────────────
-
-
-@frappe.whitelist()
-# ── APPEND THIS ENTIRE BLOCK TO THE END OF sales_api.py ──────────────────────
-
-
-@frappe.whitelist()
-# ── APPEND THIS ENTIRE BLOCK TO THE END OF sales_api.py ──────────────────────
-
-
-@frappe.whitelist()
-# ── APPEND THIS ENTIRE BLOCK TO THE END OF sales_api.py ──────────────────────
+def get_user_access():
+    """Role-wise access flags so the UI can hide sections the user can't read."""
+    return {
+        "can_view_invoices": _can_read("Sales Invoice"),
+        "can_view_orders":   _can_read("Sales Order"),
+        "is_system_manager": "System Manager" in frappe.get_roles(),
+    }
 
 
 @frappe.whitelist()
@@ -685,7 +706,7 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
     """
     from_date, to_date = _date_args(from_date, to_date)
     cf    = _cf(company)
-    cf_so = cf.replace("si.company", "so.company")
+    cf_so = _cf(company, "so")
     p     = [from_date, to_date] + ([company] if company else [])
     # p_base excludes company so customer/filter goes BEFORE company in params
     p_base = [from_date, to_date]
@@ -755,7 +776,7 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
         except Exception:
             color_col = "sii.item_name"
 
-        cf_cn = "AND si.company=%s" if company else ""
+        cf_cn = _cf(company)
         return frappe.db.sql(f"""
             SELECT
                 {color_col}               AS color,
@@ -868,7 +889,7 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
             WHERE si.docstatus = 1
               AND si.posting_date BETWEEN %s AND %s
               AND st.sales_person = %s
-              {'AND si.company=%s' if company else ''}
+              {cf}
             GROUP BY sii.item_code, si.customer
             ORDER BY revenue DESC
             LIMIT 20
@@ -878,8 +899,8 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
     if drill_type == "cost_center_customers":
         cc_val  = (cost_center or "").strip()
         cc_like = f"%{cc_val}%"
-        cf_si   = ("AND si.company=%s" if company else "")
-        cf_so2  = ("AND so.company=%s" if company else "")
+        cf_si   = _cf(company)
+        cf_so2  = _cf(company, "so")
 
         # Cost center is stored at item level (tabSales Invoice Item), not header
         si_rows = frappe.db.sql(f"""
@@ -928,8 +949,8 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
     if drill_type == "team_customers":
         dept_val  = (department or "").strip()
         dept_like = f"%{dept_val}%"
-        cf_si   = ("AND si.company=%s" if company else "")
-        cf_so2  = ("AND so.company=%s" if company else "")
+        cf_si   = _cf(company)
+        cf_so2  = _cf(company, "so")
 
         si_rows = frappe.db.sql(f"""
             SELECT
@@ -977,25 +998,27 @@ def get_drill_down(drill_type, from_date=None, to_date=None, company=None,
 
     # ── 8. Naming series → recent documents ───────────────────────────────────
     if drill_type == "naming_series_docs":
-        cf_plain = ("AND company=%s" if company else "")
         return frappe.db.sql(f"""
             SELECT
-                name,
-                customer,
-                posting_date AS date,
-                grand_total,
-                status
-            FROM `tabSales Invoice`
-            WHERE docstatus = 1
-              AND posting_date BETWEEN %s AND %s
-              AND naming_series = %s
-              {cf_plain}
-            ORDER BY posting_date DESC
+                si.name,
+                si.customer,
+                si.posting_date AS date,
+                si.grand_total,
+                si.status
+            FROM `tabSales Invoice` si
+            WHERE si.docstatus = 1
+              AND si.posting_date BETWEEN %s AND %s
+              AND si.naming_series = %s
+              {cf}
+            ORDER BY si.posting_date DESC
             LIMIT 20
         """, p_base + [naming_series] + p_co, as_dict=True)
 
     # ── 9. Transaction → line items (SI or SO) ─────────────────────────────────
     if drill_type == "transaction_items":
+        parent_dt = "Sales Invoice" if doc_type == "Invoice" else "Sales Order"
+        if not doc_name or not frappe.has_permission(parent_dt, "read", doc=doc_name):
+            return []
         if doc_type == "Invoice":
             return frappe.db.sql(f"""
                 SELECT

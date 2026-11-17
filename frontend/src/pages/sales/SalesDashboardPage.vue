@@ -1190,7 +1190,10 @@ export default {
       const txSearch  = ref("");
       const isSystemManager = ref(false);
 
-      const tabs = [
+      // Role-wise access (from ERPNext Role Permissions on Sales Invoice / Sales Order)
+      const access = ref({ can_view_invoices: true, can_view_orders: true });
+
+      const allTabs = [
         { key: "overview",        icon: "📊", label: "Overview" },
         { key: "invoices",        icon: "🧾", label: "Sales Invoices" },
         { key: "orders",          icon: "📦", label: "Sales Orders" },
@@ -1203,6 +1206,10 @@ export default {
         { key: "naming_series",   icon: "🔖", label: "Naming Series" },
         { key: "transactions",    icon: "🔄", label: "Transactions" },
       ];
+      const tabs = computed(() => allTabs.filter(t =>
+        !(t.key === "invoices" && !access.value.can_view_invoices) &&
+        !(t.key === "orders"   && !access.value.can_view_orders)
+      ));
 
       const empty = {
         invoice: { total_invoiced: 0, total_collected: 0, total_outstanding: 0, collection_rate: 0, count: 0, status_breakdown: {} },
@@ -1534,7 +1541,12 @@ export default {
 
       onMounted(async () => {
         await loadFilterOptions();
-        call("check_app_permission", {}).then(v => { isSystemManager.value = !!v; }).catch(() => {});
+        call("get_user_access", {}).then(v => {
+          if (!v) return;
+          access.value = v;
+          isSystemManager.value = !!v.is_system_manager;
+          if (!tabs.value.some(t => t.key === activeTab.value)) activeTab.value = "overview";
+        }).catch(() => {});
       });
 
 
@@ -1673,7 +1685,7 @@ export default {
 
       return {
         filters, activeRange, quickRanges, loading, companies,
-        activeTab, tabs, txSearch, isSystemManager,
+        activeTab, tabs, txSearch, isSystemManager, access,
         summary, trend, topCustomers,
         drill, drillCache, isDrillOpen, getDrillRows, isDrillLoading, toggleDrill, expandAll, collapseAll,
         tableSort, filterText, getSort, toggleSort, sortedRows, sortIcon, sortIconActive,
